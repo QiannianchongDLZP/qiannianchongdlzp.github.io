@@ -885,8 +885,11 @@ input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-sele
 .touch-select-dialog { margin: 0; border: 0; width: min(520px, calc(100vw - 24px)); max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); overflow: hidden; }
 .touch-select-dialog::backdrop { background: rgba(0, 0, 0, .5); }
 .touch-select-dialog .wbody { min-height: 0; overflow: hidden; }
-.touch-select-options { display: flex; flex-direction: column; gap: 5px; overflow-y: auto; min-height: 0; max-height: min(420px, calc(100vh - 172px)); max-height: min(420px, calc(100dvh - 172px)); overscroll-behavior: contain; touch-action: pan-y; }
-.touch-select-option { flex: none; min-height: 44px; padding: 10px 12px; white-space: normal; overflow-wrap: anywhere; text-align: left; line-height: 1.5; }
+.touch-select-options { display: block; flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; min-height: 0; max-height: min(420px, calc(100vh - 172px)); max-height: min(420px, calc(100dvh - 172px)); overscroll-behavior: contain; touch-action: none; scrollbar-gutter: stable; }
+.touch-select-option { display: block; width: 100%; min-height: 44px; padding: 10px 12px; white-space: normal; overflow-wrap: anywhere; text-align: left; line-height: 1.5; touch-action: none; }
+.touch-select-option + .touch-select-option { margin-top: 5px; }
+.touch-select-dialog .touch-select-footer { flex: none; align-items: center; }
+.touch-select-scroll-actions { display: flex; gap: 8px; margin-right: auto; }
 .touch-select-option[aria-selected="true"] { background: #d4dfef; }
 /* Title dialogs use the original game's centered modal shell. */
 .panel.title-panel{margin:0;width:min(440px,100%)}
@@ -3062,6 +3065,64 @@ const Y2K = (() => {
       input.dispatchEvent(new Event('change', { bubbles: true }));
     });
   }
+  // Some tablet WebViews do not reliably pan a list of buttons inside a modal
+  // dialog. Handle only this picker's touch/pen drags; mouse wheel and keyboard
+  // scrolling stay native. Never activate an option at the end of a drag.
+  function bindTouchPickerScroll(list) {
+    let drag = null, ignoreClickUntil = 0;
+    const begin = (kind, id, x, y, target) => {
+      ignoreClickUntil = 0;
+      drag = { kind, id, x, y, top: list.scrollTop, button: target.closest?.('.touch-select-option'), moved: false, touchId: kind === 'touch' ? id : null };
+    };
+    const move = (event, x, y) => {
+      if (!drag) return;
+      const dy = drag.y - y;
+      if (!drag.moved && (Math.abs(dy) < 6 || Math.abs(dy) < Math.abs(x - drag.x) * .75)) return;
+      if (!drag.moved) {
+        drag.moved = true;
+        if (drag.button) controlCancels.get(drag.button)?.();
+        if (drag.kind === 'pointer') { try { list.setPointerCapture(drag.id); } catch (_) {} }
+      }
+      if (event.cancelable) event.preventDefault();
+      list.scrollTop = drag.top + dy;
+    };
+    const end = event => {
+      if (!drag) return;
+      const moved = drag.moved; drag = null;
+      if (moved) {
+        ignoreClickUntil = Date.now() + 800;
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    list.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'mouse') { ignoreClickUntil = 0; return; }
+      if (event.isPrimary && ['touch', 'pen'].includes(event.pointerType)) begin('pointer', event.pointerId, event.clientX, event.clientY, event.target);
+    }, true);
+    list.addEventListener('pointermove', event => { if (drag?.kind === 'pointer' && drag.id === event.pointerId) move(event, event.clientX, event.clientY); }, true);
+    list.addEventListener('pointerup', event => { if (drag?.kind === 'pointer' && drag.id === event.pointerId) end(event); }, true);
+    list.addEventListener('pointercancel', event => {
+      if (drag?.kind !== 'pointer' || drag.id !== event.pointerId) return;
+      // WebKit can cancel the pointer stream but continue the touch stream.
+      if (drag.touchId !== null) { drag.kind = 'touch'; drag.id = drag.touchId; }
+      else end(event);
+    }, true);
+    list.addEventListener('touchstart', event => {
+      if (event.touches.length !== 1) { if (drag?.button) controlCancels.get(drag.button)?.(); drag = null; return; }
+      const touch = event.touches[0];
+      if (!drag) begin('touch', touch.identifier, touch.clientX, touch.clientY, event.target);
+      else drag.touchId = touch.identifier;
+    }, { capture: true, passive: true });
+    list.addEventListener('touchmove', event => {
+      const touch = drag && [...event.touches].find(t => t.identifier === drag.touchId);
+      if (touch) move(event, touch.clientX, touch.clientY);
+    }, { capture: true, passive: false });
+    list.addEventListener('touchend', event => { if (drag && [...event.changedTouches].some(t => t.identifier === drag.touchId)) end(event); }, { capture: true, passive: false });
+    list.addEventListener('touchcancel', event => { if (drag) { if (drag.button) controlCancels.get(drag.button)?.(); end(event); } }, true);
+    list.addEventListener('click', event => {
+      if (event.detail !== 0 && Date.now() < ignoreClickUntil) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+  }
   // Use visible in-page options on touch devices instead of relying on a native picker click.
   function bindTouchSelect(select, win) {
     const open = () => {
@@ -3070,8 +3131,10 @@ const Y2K = (() => {
       const dialog = h('dialog', { class: 'dlg98 out touch-select-dialog', 'aria-label': title });
       const list = h('div', { class: 'touch-select-options', role: 'listbox', 'aria-label': title });
       let done = false;
+      let resizeObserver = null;
       const finish = value => {
         if (done) return; done = true;
+        resizeObserver?.disconnect();
         win.selectPicker = null;
         if (dialog.open) dialog.close(); dialog.remove();
         if (!select.isConnected) return;
@@ -3088,9 +3151,22 @@ const Y2K = (() => {
           'data-select-value': option.value, text: option.textContent }, () => finish(option.value));
         list.append(button);
       }
+      bindTouchPickerScroll(list);
+      // Also give touch users a reliable non-gesture way to reach every file.
+      const turn = direction => { list.scrollTop += direction * Math.max(44, list.clientHeight - 44); syncPaging(); };
+      const up = controlButton({ class: 'b98', text: _t('上翻'), 'aria-label': _t('向上翻页') }, () => turn(-1));
+      const down = controlButton({ class: 'b98', text: _t('下翻'), 'aria-label': _t('向下翻页') }, () => turn(1));
+      const paging = h('div', { class: 'touch-select-scroll-actions' }, up, down);
+      const syncPaging = () => {
+        const max = Math.max(0, list.scrollHeight - list.clientHeight);
+        paging.hidden = max <= 1;
+        up.disabled = list.scrollTop <= 1;
+        down.disabled = list.scrollTop >= max - 1;
+      };
+      list.addEventListener('scroll', syncPaging, { passive: true });
       dialog.append(h('div', { class: 'titlebar' }, h('span', { class: 't', text: title }),
         controlButton({ class: 'b98 tbb', 'aria-label': _t('关闭'), text: '×' }, () => finish())),
-        h('div', { class: 'wbody' }, list, h('div', { class: 'row' }, controlButton({ class: 'b98', text: _t('取消') }, () => finish()))));
+        h('div', { class: 'wbody' }, list, h('div', { class: 'row touch-select-footer' }, paging, controlButton({ class: 'b98', text: _t('取消') }, () => finish()))));
       dialog.addEventListener('cancel', event => { event.preventDefault(); finish(); });
       dialog.addEventListener('close', () => finish());
       dialog.addEventListener('keydown', event => event.stopPropagation());
@@ -3103,6 +3179,8 @@ const Y2K = (() => {
       document.body.append(dialog); dialog.showModal();
       const current = list.querySelector('[aria-selected="true"]:not(:disabled)') || list.querySelector('button:not(:disabled)');
       current?.focus({ preventScroll: true }); current?.scrollIntoView({ block: 'nearest' });
+      syncPaging();
+      if (typeof ResizeObserver === 'function') { resizeObserver = new ResizeObserver(syncPaging); resizeObserver.observe(list); }
     };
     // Cancel only these native pickers, leaving other form controls and page scrolling alone.
     select.addEventListener('pointerdown', event => { if (['touch', 'pen'].includes(event.pointerType) && event.cancelable) event.preventDefault(); });
